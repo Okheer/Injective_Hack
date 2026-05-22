@@ -4,7 +4,15 @@ signals.py — Funding Rate Carry + Hurst-Corrected RSI
 
 import numpy as np
 import aiohttp
+import os
 from dataclasses import dataclass
+from pyinjective.indexer_client import IndexerClient
+from pyinjective.core.network import Network
+from pyinjective.client.model.pagination import PaginationOption
+from dotenv import load_dotenv
+
+load_dotenv()
+
 
 
 @dataclass
@@ -139,39 +147,77 @@ def generate_signal(
     )
 
 
-async def fetch_funding_rate(market_id: str) -> float:
+async def get_indexer_client(network_name: str = None) -> IndexerClient:
+    """Helper to instantiate IndexerClient based on configured network."""
+    if network_name is None:
+        network_name = os.getenv("INJECTIVE_NETWORK", "testnet")
+    network = Network.testnet() if network_name == "testnet" else Network.mainnet()
+    return IndexerClient(network)
+
+
+async def fetch_funding_rate(market_id: str, client: IndexerClient = None) -> float:
     """
-    Fetch current funding rate from Injective LCD.
+    Fetch current funding rate from Injective Indexer gRPC.
     Returns funding rate as decimal (e.g. -0.00012 = -0.012%)
     """
-    url = f"https://lcd.injective.network/injective/exchange/v1beta1/funding_rates/{market_id}"
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as r:
-                data = await r.json()
-                # funding_info[0] is most recent
-                rate_str = data.get("funding_info", [{}])[0].get("rate", "0")
-                return float(rate_str)
+        if client is None:
+            client = await get_indexer_client()
+        res = await client.fetch_funding_rates(market_id=market_id)
+        rates = res.get("fundingRates", [])
+        if rates:
+            return float(rates[0].get("rate", "0"))
+        return 0.0
     except Exception:
         return 0.0  # safe fallback
 
 
-async def fetch_recent_prices(market_id: str, n: int = 100) -> list[float]:
+async def fetch_recent_prices(market_id: str, n: int = 100, client: IndexerClient = None) -> list[float]:
     """
-    Fetch recent trade prices from Injective for Hurst estimation.
+    Fetch recent trade prices from Injective Indexer gRPC for Hurst estimation.
     Returns list of floats ordered oldest→newest.
+    
+    Uses pagination to fetch 500 trades and filters out liquidations and consecutive duplicates
+    to yield organic price movements.
     """
-    url = (
-        f"https://lcd.injective.network/injective/exchange/v1beta1/derivative/trades"
-        f"?marketId={market_id}&limit={n}"
-    )
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url) as r:
-                data = await r.json()
-                trades = data.get("trades", [])
-                prices = [float(t["positionDelta"]["executionPrice"]) / 1e18
-                          for t in reversed(trades)]  # oldest first
-                return prices if prices else [28.0] * n  # fallback
+        if client is None:
+            client = await get_indexer_client()
+        
+        pagination = PaginationOption(limit=500)
+        res = await client.fetch_derivative_trades(market_ids=[market_id], pagination=pagination)
+        trades = res.get("trades", [])
+        
+        # The gRPC Trades are returned newest first.
+        # We reverse them to get oldest first.
+        prices = []
+        for t in reversed(trades):
+            # Skip liquidations to capture organic market behavior
+            if t.get("tradeExecutionType") == "marketLiquidation":
+                continue
+            if "positionDelta" in t and "executionPrice" in t["positionDelta"]:
+                p = float(t["positionDelta"]["executionPrice"]) / 1e6
+                # Filter out consecutive duplicates to capture clean tick updates
+                if not prices or prices[-1] != p:
+                    prices.append(p)
+                
+        if len(prices) >= n:
+            return prices[-n:]
+        elif len(prices) > 0:
+            # Pad if needed
+            return [prices[0]] * (n - len(prices)) + prices
+        
+        # Fallback to general price if no organic trades found
+        fallback_prices = []
+        for t in reversed(trades):
+            if "positionDelta" in t and "executionPrice" in t["positionDelta"]:
+                fallback_prices.append(float(t["positionDelta"]["executionPrice"]) / 1e6)
+        if len(fallback_prices) >= n:
+            return fallback_prices[-n:]
+        elif len(fallback_prices) > 0:
+            return [fallback_prices[0]] * (n - len(fallback_prices)) + fallback_prices
+            
+        return [5.1] * n  # safe fallback using current INJ price
     except Exception:
-        return [28.0] * n
+        return [5.1] * n
+
