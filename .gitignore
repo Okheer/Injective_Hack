@@ -1,0 +1,26 @@
+# Environments
+venv/
+.env
+.venv
+env/
+python-venv/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# Node
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Binaries/Large Files
+Antigravity/
+Antigravity.tar.gz
