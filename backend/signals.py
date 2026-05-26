@@ -5,6 +5,8 @@ signals.py — Funding Rate Carry + Hurst-Corrected RSI
 import numpy as np
 import aiohttp
 import os
+import logging
+import time
 from dataclasses import dataclass
 from pyinjective.indexer_client import IndexerClient
 from pyinjective.core.network import Network
@@ -12,6 +14,13 @@ from pyinjective.client.model.pagination import PaginationOption
 from dotenv import load_dotenv
 
 load_dotenv()
+
+logger = logging.getLogger("signals")
+
+# ── Price staleness tracking ─────────────────────────────────────────────
+_last_price_hash = None
+_last_new_data_time = 0.0
+_stale_count = 0
 
 
 
@@ -36,13 +45,17 @@ def estimate_hurst(prices: list[float], max_lag: int = 20) -> float:
     """
     ts = np.array(prices)
     if len(ts) < max_lag * 2:
+        logger.info(f"   [Hurst] Insufficient data ({len(ts)} pts < {max_lag*2}), defaulting H=0.50")
         return 0.5  # default to Brownian if insufficient data
     lags = range(2, min(max_lag, len(ts) // 2))
     tau = [np.std(np.subtract(ts[lag:], ts[:-lag])) for lag in lags]
     if not tau or min(tau) <= 0:
+        logger.info(f"   [Hurst] Zero variance detected, defaulting H=0.50")
         return 0.5
     poly = np.polyfit(np.log(list(lags)), np.log(tau), 1)
-    return float(np.clip(poly[0], 0.01, 0.99))
+    H = float(np.clip(poly[0], 0.01, 0.99))
+    logger.info(f"   [Hurst] GHE regression: slope={poly[0]:.4f} → H={H:.4f} | lags=[2..{max(lags)}] | n={len(prices)} pts")
+    return H
 
 
 def compute_rsi(prices: list[float], period: int) -> float:
@@ -166,9 +179,13 @@ async def fetch_funding_rate(market_id: str, client: IndexerClient = None) -> fl
         res = await client.fetch_funding_rates(market_id=market_id)
         rates = res.get("fundingRates", [])
         if rates:
-            return float(rates[0].get("rate", "0"))
+            rate = float(rates[0].get("rate", "0"))
+            logger.info(f"   [gRPC] Funding rate fetched: {rate:.10f} ({rate*100:.6f}%)")
+            return rate
+        logger.info(f"   [gRPC] No funding rates returned for market")
         return 0.0
-    except Exception:
+    except Exception as e:
+        logger.warning(f"   [gRPC] Funding rate fetch error: {e}")
         return 0.0  # safe fallback
 
 
@@ -178,8 +195,10 @@ async def fetch_recent_prices(market_id: str, n: int = 100, client: IndexerClien
     Returns list of floats ordered oldest→newest.
     
     Uses pagination to fetch 500 trades and filters out liquidations and consecutive duplicates
-    to yield organic price movements.
+    to yield organic price movements. Tracks data staleness.
     """
+    global _last_price_hash, _last_new_data_time, _stale_count
+
     try:
         if client is None:
             client = await get_indexer_client()
@@ -200,6 +219,20 @@ async def fetch_recent_prices(market_id: str, n: int = 100, client: IndexerClien
                 # Filter out consecutive duplicates to capture clean tick updates
                 if not prices or prices[-1] != p:
                     prices.append(p)
+
+        # Track data staleness
+        if prices:
+            price_hash = hash(tuple(prices[-20:]))  # hash of last 20 prices
+            if price_hash != _last_price_hash:
+                _last_price_hash = price_hash
+                _last_new_data_time = time.time()
+                _stale_count = 0
+                logger.info(f"   [gRPC] ✅ Fresh price data: {len(prices)} unique ticks | Latest: ${prices[-1]:.4f}")
+            else:
+                _stale_count += 1
+                stale_secs = time.time() - _last_new_data_time if _last_new_data_time else 0
+                if _stale_count % 5 == 1:  # log every 5th stale fetch to avoid spam
+                    logger.info(f"   [gRPC] ♻️ Same trade data (stale {stale_secs:.0f}s, {_stale_count} checks) — no new trades on-chain")
                 
         if len(prices) >= n:
             return prices[-n:]
@@ -218,6 +251,7 @@ async def fetch_recent_prices(market_id: str, n: int = 100, client: IndexerClien
             return [fallback_prices[0]] * (n - len(fallback_prices)) + fallback_prices
             
         return [5.1] * n  # safe fallback using current INJ price
-    except Exception:
+    except Exception as e:
+        logger.warning(f"   [gRPC] Price fetch error: {e}")
         return [5.1] * n
 

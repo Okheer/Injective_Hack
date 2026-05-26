@@ -1,14 +1,15 @@
 """
-reasoning.py — Claude writes the on-chain reasoning log
+reasoning.py — AI-powered on-chain reasoning log writer
+Supports: Google Gemini (primary) → Anthropic Claude (fallback) → Local quantitative (last resort)
 """
 
 import os
-import anthropic
 import json
 from dotenv import load_dotenv
 from signals import SignalResult
 
 load_dotenv()
+
 
 def build_reasoning_prompt(
     signal: SignalResult,
@@ -45,49 +46,88 @@ RISK: [stop loss and why it was set at this level]
 Be precise, not promotional. This is a scientific record."""
 
 
+def _call_gemini(prompt: str) -> str:
+    """Call Google Gemini API via REST (avoids protobuf conflicts)."""
+    from gemini_client import call_gemini
+    return call_gemini(prompt, max_tokens=300)
+
+
+def _call_anthropic(prompt: str) -> str:
+    """Call Anthropic Claude API."""
+    import anthropic
+    api_key = os.getenv("ANTHROPIC_API_KEY")
+    client = anthropic.Anthropic(api_key=api_key)
+    message = client.messages.create(
+        model="claude-sonnet-4-20250514",
+        max_tokens=300,
+        messages=[{"role": "user", "content": prompt}]
+    )
+    return message.content[0].text
+
+
+def _local_fallback(signal: SignalResult, trade: dict) -> str:
+    """Quantitative fallback when no API key is available."""
+    rsi_status = "oversold" if signal.rsi < 35 else ("overbought" if signal.rsi > 65 else "neutral")
+    return (
+        f"SIGNAL: Combined momentum {rsi_status} and carry triggered {trade['direction'].upper()} {trade['market']}.\n"
+        f"RATIONALE: Hurst exponent of {signal.hurst_H:.3f} indicates anti-persistent mean-reversion. "
+        f"Standard 14-period RSI calibrated down to {signal.corrected_period} due to fractal roughness, confirming {rsi_status} ({signal.rsi:.2f}).\n"
+        f"EXPECTED: Mean reversion snapback to spot price within next 4 hours.\n"
+        f"RISK: Stop loss placed at {trade['stop_loss_pct']}% to mitigate tail risk."
+    )
+
+
 def write_reasoning(
     signal: SignalResult,
     trade: dict,
     market_context: dict = None
 ) -> str:
     """
-    Calls Claude to generate on-chain reasoning log.
-    Returns formatted string ready for tx memo or contract storage.
+    Generate on-chain reasoning log using best available AI provider.
+    Priority: Gemini → Claude → Local fallback
     """
-    api_key = os.getenv("ANTHROPIC_API_KEY")
-    if not api_key:
-        return "Reasoning module error: No ANTHROPIC_API_KEY set."
-
     if market_context is None:
         market_context = {}
 
-    client = anthropic.Anthropic(api_key=api_key)
     prompt = build_reasoning_prompt(signal, trade, market_context)
-    
-    try:
-        message = client.messages.create(
-            model="claude-3-5-sonnet-20240620",
-            max_tokens=300,
-            messages=[{"role": "user", "content": prompt}]
-        )
-        reasoning_text = message.content[0].text
-        
-        # Build full structured log
-        log = {
-            "version": 1,
-            "trade_tx": trade.get("tx_hash", "pending"),
-            "market": trade["market"],
-            "direction": trade["direction"],
-            "entry_price": trade["entry_price"],
-            "signal": {
-                "funding_rate": signal.funding_rate,
-                "hurst_H": signal.hurst_H,
-                "rsi": signal.rsi,
-                "rsi_period_used": signal.corrected_period,
-                "confidence": signal.confidence,
-            },
-            "reasoning": reasoning_text,
-        }
-        return json.dumps(log)
-    except Exception as e:
-        return f"Error generating reasoning: {str(e)}"
+    reasoning_text = None
+    provider_used = "local_fallback"
+
+    # Try Gemini first
+    if os.getenv("GEMINI_API_KEY"):
+        try:
+            reasoning_text = _call_gemini(prompt)
+            provider_used = "gemini"
+        except Exception as e:
+            print(f"[reasoning] Gemini call failed: {e}")
+
+    # Try Anthropic second
+    if reasoning_text is None and os.getenv("ANTHROPIC_API_KEY"):
+        try:
+            reasoning_text = _call_anthropic(prompt)
+            provider_used = "anthropic"
+        except Exception as e:
+            print(f"[reasoning] Anthropic call failed: {e}")
+
+    # Local fallback
+    if reasoning_text is None:
+        reasoning_text = _local_fallback(signal, trade)
+        provider_used = "local_fallback"
+
+    log = {
+        "version": 1,
+        "trade_tx": trade.get("tx_hash", "pending"),
+        "market": trade["market"],
+        "direction": trade["direction"],
+        "entry_price": trade["entry_price"],
+        "signal": {
+            "funding_rate": signal.funding_rate,
+            "hurst_H": signal.hurst_H,
+            "rsi": signal.rsi,
+            "rsi_period_used": signal.corrected_period,
+            "confidence": signal.confidence,
+        },
+        "reasoning": reasoning_text,
+        "ai_provider": provider_used,
+    }
+    return json.dumps(log)

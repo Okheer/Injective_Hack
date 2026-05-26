@@ -45,9 +45,54 @@ class InjectiveClient:
     ):
         """
         Place a derivative order on Injective.
-        Note: This is a placeholder for the actual implementation using injective-py.
-        In a real scenario, this would involve building the MsgCreateDerivativeLimitOrder
-        or similar and broadcasting it.
+        Builds, signs, and broadcasts a MsgCreateDerivativeMarketOrder or MsgCreateDerivativeLimitOrder to the chain.
         """
-        # Implementation details would go here
-        pass
+        if not self.priv_key:
+            raise ValueError("No private key configured (INJ_PRIVATE_KEY). Cannot sign or broadcast on-chain transaction.")
+            
+        client = await self.get_client()
+        
+        # Subaccount ID is derived from address for index 0
+        subaccount_id = self.address.to_subaccount_id(index=0)
+        
+        # Setup Composer
+        from pyinjective.composer import Composer as GrpcComposer
+        composer = GrpcComposer(network=self.network.string())
+        
+        # Margin calculated as price * quantity / leverage
+        margin = (price * quantity) / leverage
+        order_type = 1 if is_buy else 2  # BUY = 1, SELL = 2
+        
+        # Build market order message
+        msg = composer.MsgCreateDerivativeMarketOrder(
+            sender=self.address.to_acc_bech32(),
+            market_id=market_id,
+            subaccount_id=subaccount_id,
+            fee_recipient=self.address.to_acc_bech32(),
+            price=str(price),
+            quantity=str(quantity),
+            margin=str(margin),
+            order_type=order_type
+        )
+        
+        # Fetch account details for signing sequence
+        account_num, sequence = await client.get_account_sequence(self.address.to_acc_bech32())
+        
+        # Build Transaction
+        from pyinjective.transaction import Transaction
+        tx = Transaction(
+            msgs=[msg],
+            sequence=sequence,
+            account_num=account_num,
+            chain_id=self.network.chain_id,
+        )
+        
+        # Sign transaction
+        sim_sign_doc = tx.get_sign_doc(self.pub_key)
+        signature = self.priv_key.sign(sim_sign_doc)
+        tx.append_signature(signature, self.pub_key)
+        
+        # Broadcast transaction raw bytes
+        tx_raw_bytes = tx.get_tx_bytes()
+        res = await client.broadcast_tx_sync(tx_raw_bytes)
+        return res
